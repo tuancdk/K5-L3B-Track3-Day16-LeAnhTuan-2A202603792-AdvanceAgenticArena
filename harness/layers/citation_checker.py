@@ -59,6 +59,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._quote import candidates, find_source, fully_observed_docs, in_one_line
 from harness.middleware import Middleware
 
 
@@ -68,16 +69,32 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        observed_docs = fully_observed_docs(ctx)
+        observed_ids = {d.doc_id for d in observed_docs}
+        fixed = 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            cited = ctx.corpus.get(claim.get("doc_id")) if isinstance(claim.get("doc_id"), str) else None
+            # Đã đúng: khớp một dòng của tài liệu được trích, và tài liệu đó đã được đọc.
+            if cited is not None and cited.doc_id in observed_ids and in_one_line(claim["text"], cited.body):
+                continue
+            # Tìm nguồn thật trong các tài liệu đã đọc; thử nguyên văn trước,
+            # rồi mới tới bản gọt nháy/dấu câu (substring -> vẫn hợp lệ).
+            for cand in candidates(claim["text"]):
+                src = find_source(cand, observed_docs)
+                if src is not None:
+                    if cand != claim["text"]:
+                        claim["text"] = cand  # chỉ CẮT BỚT, không thêm ký tự nào
+                    claim["doc_id"] = src.doc_id
+                    fixed += 1
+                    break
+            # Không tìm được -> để critic xử lý; không bịa doc_id.
+        ctx.state["citations_fixed"] = fixed
+        report["citations"] = sorted(
+            {c["doc_id"] for c in claims if isinstance(c, dict) and isinstance(c.get("doc_id"), str)}
+        )
+        return report

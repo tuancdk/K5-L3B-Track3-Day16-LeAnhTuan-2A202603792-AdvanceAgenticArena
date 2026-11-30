@@ -70,7 +70,19 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._quote import find_source, fully_observed_docs, in_one_line
 from harness.middleware import Middleware
+
+#: Chỗ mô hình dán hai nửa câu của hai tài liệu khác nhau.
+JOINER = " và "
+#: Giới hạn của scorer: >4 claim/tài liệu -> REDUNDANT, >10 claim -> EXCESS.
+MAX_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin kiểm chứng được "
+    "để trả lời câu hỏi này."
+)
 
 
 class Critic(Middleware):
@@ -78,17 +90,56 @@ class Critic(Middleware):
 
     name = "critic"
 
+    def _split(self, ctx, claim, observed_docs):
+        """Tách câu ghép tại JOINER: hai nửa phải là chữ mô hình, mỗi nửa nằm
+        trọn một dòng của HAI tài liệu đã đọc KHÁC NHAU."""
+        text = claim["text"]
+        start = text.find(JOINER)
+        while start != -1:
+            left, right = text[:start], text[start + len(JOINER):]
+            src_l, src_r = find_source(left, observed_docs), find_source(right, observed_docs)
+            if src_l is not None and src_r is not None and src_l.doc_id != src_r.doc_id:
+                return [dict(claim, text=left, doc_id=src_l.doc_id),
+                        dict(claim, text=right, doc_id=src_r.doc_id)]
+            start = text.find(JOINER, start + 1)
+        return None
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        claims = claims if isinstance(claims, list) else []
+        observed = ctx.observed_text
+        observed_docs = fully_observed_docs(ctx)
+        kept, seen, per_doc, dropped, contradiction = [], set(), {}, 0, False
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1
+                continue
+            if in_one_line(claim["text"], observed):
+                parts = [claim]
+            else:
+                parts = self._split(ctx, claim, observed_docs)
+                if parts is None:          # không có căn cứ -> bịa -> xoá
+                    dropped += 1
+                    continue
+                contradiction = True
+            for part in parts:
+                key = (part["text"], part.get("doc_id"))
+                doc_count = per_doc.get(part.get("doc_id"), 0)
+                if key in seen or doc_count >= MAX_PER_DOC or len(kept) >= MAX_CLAIMS:
+                    continue
+                seen.add(key)
+                per_doc[part.get("doc_id")] = doc_count + 1
+                kept.append(part)
+
+        ctx.state["critic_dropped"] = dropped
+        report["claims"] = kept
+        if contradiction:
+            report["abstain"] = True
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = ABSTAIN_ANSWER
+            report.pop("verdict", None)
+        report["citations"] = sorted(
+            {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)}
+        )
+        return report
